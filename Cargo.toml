@@ -1,0 +1,65 @@
+[package]
+name = "ferrox"
+version = "0.14.0"
+edition = "2021"
+rust-version = "1.88"
+description = "A safe, native Rust terminal workspace for Linux: tabs, SSH and SFTP"
+license = "MIT OR Apache-2.0"
+repository = "https://example.invalid/ferrox"
+readme = "README.md"
+keywords = ["terminal", "ssh", "sftp", "egui", "linux"]
+categories = ["command-line-utilities", "gui"]
+
+[features]
+default = []
+# Developer-only startup hooks used by the headless Linux smoke test.
+# Release builds never enable this feature.
+smoke-hooks = []
+
+[dependencies]
+alacritty_terminal = { version = "0.26.0", default-features = false }
+anyhow = "1.0"
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+directories = "6.0"
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+egui-phosphor = { version = "0.9", features = ["fill"] }
+encoding_rs = "0.8"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png"] }
+openssh-sftp-client = "0.15.12"
+portable-pty = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serialport = { version = "4", default-features = false }
+suppaftp = { version = "13", default-features = false, features = ["rustls-ring"] }
+tempfile = "3.0"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "process"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-width = "0.2"
+zeroize = "1.9"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+# Same version as portable-pty, to read the terminal mode of its PTY.
+nix = { version = "0.28", default-features = false, features = ["term"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 1
+
+# Key derivation is deliberately heavy; keep debug builds usable.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

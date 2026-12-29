@@ -1,0 +1,33 @@
+//! FerroX: a native Rust workspace for local shells, OpenSSH sessions and SFTP.
+
+pub mod app;
+pub mod backend;
+pub mod desktop;
+pub mod edit;
+pub mod ftp;
+pub mod highlight;
+pub mod hotkeys;
+pub mod import;
+pub mod local;
+pub mod lockwatch;
+pub mod macros;
+pub mod monitor;
+pub mod pty;
+pub mod sanitize;
+pub mod schemes;
+pub mod secrets;
+pub mod serial;
+pub mod session;
+pub mod sessionlog;
+pub mod settings;
+pub mod sftp;
+pub mod sftp_ui;
+pub mod ssh;
+pub mod telnet;
+pub mod terminal;
+pub mod terminal_ui;
+pub mod theme;
+pub mod transfer;
+pub mod tunnel;
+pub mod tunnel_ui;
+pub mod vault;

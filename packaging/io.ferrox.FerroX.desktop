@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=FerroX
+GenericName=Terminal and SSH workspace
+Comment=Local terminals, OpenSSH sessions and SFTP in one native window
+Comment[ru]=Локальные терминалы, SSH через OpenSSH и SFTP в одном нативном окне
+Exec=ferrox
+Icon=io.ferrox.FerroX
+Terminal=false
+Categories=System;TerminalEmulator;Network;
+Keywords=terminal;console;ssh;sftp;openSSH;moba;
+StartupNotify=true

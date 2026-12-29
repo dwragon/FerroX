@@ -1,0 +1,58 @@
+# FerroX 0.2 — пример файла профилей.
+# Рабочий файл: ~/.config/ferrox/sessions.toml (права 0600).
+# Пароли и парольные фразы здесь НЕ хранятся и не поддерживаются.
+
+version = 1
+
+[[sessions]]
+id = 1
+name = "Домашний сервер"
+group = "Home_Servers"
+
+[sessions.connection]
+protocol = "ssh"
+host = "192.0.2.10"
+port = 22
+username = "alice"
+
+[sessions.connection.auth]
+method = "agent" # клавиши из ssh-agent / ssh_config; forwarding выключен
+
+[[sessions]]
+id = 2
+name = "Офисный шлюз"
+group = "Офис"
+
+[sessions.connection]
+protocol = "ssh"
+host = "gate.example.org"
+port = 2222
+username = "alice"
+
+[sessions.connection.auth]
+method = "private_key"
+path = "~/.ssh/id_ed25519"
+
+[[sessions]]
+id = 3
+name = "Резервный вход по паролю"
+group = "Офис"
+
+[sessions.connection]
+protocol = "ssh"
+host = "backup.example.org"
+port = 22
+username = "alice"
+
+[sessions.connection.auth]
+method = "password"
+
+[[sessions]]
+id = 4
+name = "Локальная разработка"
+group = "Локальные"
+
+[sessions.connection]
+protocol = "local"
+shell = "/bin/bash"
+cwd = "~/projects"
