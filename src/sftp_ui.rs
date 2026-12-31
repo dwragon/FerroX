@@ -181,6 +181,8 @@ pub struct SftpUi {
     pub path: String,
     pub entries: Vec<RemoteEntry>,
     pub selected: BTreeSet<String>,
+    /// The session is marked as production; destructive dialogs say so.
+    pub production: bool,
     /// Start of a Shift range selection.
     anchor: Option<String>,
     edits: Vec<EditSession>,
@@ -209,6 +211,7 @@ impl SftpUi {
             path: String::new(),
             entries: Vec::new(),
             selected: BTreeSet::new(),
+            production: false,
             anchor: None,
             edits: Vec::new(),
             fetching: None,
@@ -1147,6 +1150,7 @@ impl SftpUi {
     /// command action when the user confirms it.
     pub fn show_dialog(&mut self, ctx: &Context) -> Option<SftpAction> {
         let self_edits = &self.edits;
+        let production = self.production;
         let dialog = self.dialog.as_mut()?;
         let mut close = false;
         let mut action: Option<SftpAction> = None;
@@ -1155,6 +1159,16 @@ impl SftpUi {
             .frame(dialog_frame())
             .show(ctx, |ui| {
                 ui.set_width(470.0);
+                if production
+                    && matches!(dialog, SftpDialog::Delete { .. } | SftpDialog::Overwrite { .. })
+                {
+                    ui.label(
+                        RichText::new("PRODUCTION-сервер")
+                            .strong()
+                            .size(13.0)
+                            .color(theme::red()),
+                    );
+                }
                 match dialog {
                     SftpDialog::Download { remote, is_dir, name, path, error } => {
                         let title = if *is_dir { "Скачать папку" } else { "Скачать файл" };

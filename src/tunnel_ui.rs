@@ -6,6 +6,7 @@ use eframe::egui::{
     self, CornerRadius, Frame, Label, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui,
 };
 
+use crate::share_ui::{ShareAction, ShareUi};
 use crate::theme;
 use crate::tunnel::{TunnelKind, TunnelSpec};
 
@@ -30,7 +31,11 @@ pub enum TunnelAction {
         add: bool,
     },
     /// Start this tunnel automatically with the saved profile, or stop doing so.
-    Remember { spec: TunnelSpec, remember: bool },
+    Remember {
+        spec: TunnelSpec,
+        remember: bool,
+    },
+    Share(ShareAction),
 }
 
 pub struct TunnelUi {
@@ -42,7 +47,9 @@ pub struct TunnelUi {
     host: String,
     remote_port: String,
     error: Option<String>,
-    socks: bool,
+    /// What the form below creates.
+    kind: TunnelKind,
+    pub share: ShareUi,
 }
 
 impl Default for TunnelUi {
@@ -55,19 +62,16 @@ impl Default for TunnelUi {
             host: "localhost".into(),
             remote_port: String::new(),
             error: None,
-            socks: false,
+            kind: TunnelKind::Local,
+            share: ShareUi::default(),
         }
     }
 }
 
 impl TunnelUi {
     fn open(&mut self, spec: TunnelSpec) -> Option<TunnelAction> {
-        if self
-            .tunnels
-            .iter()
-            .any(|t| t.spec.local_port == spec.local_port)
-        {
-            self.error = Some("Этот локальный порт уже занят туннелем.".into());
+        if self.tunnels.iter().any(|t| t.spec.same_listener(&spec)) {
+            self.error = Some("Этот порт уже занят туннелем.".into());
             return None;
         }
         self.error = None;
@@ -116,10 +120,11 @@ impl TunnelUi {
     pub fn disconnect(&mut self) {
         self.socket = None;
         self.tunnels.clear();
+        self.share.disconnect();
     }
 
     pub fn busy(&self) -> bool {
-        self.tunnels.iter().any(|t| t.state != TunnelState::Active)
+        self.share.starting() || self.tunnels.iter().any(|t| t.state != TunnelState::Active)
     }
 
     fn set_state(&mut self, id: u64, state: TunnelState) {
@@ -141,66 +146,96 @@ impl TunnelUi {
             }
         });
         ui.label(
-            RichText::new("Порты открываются только на 127.0.0.1 этого компьютера")
+            RichText::new("Порты открываются только на 127.0.0.1 (localhost)")
                 .size(11.5)
                 .color(theme::muted()),
         );
         ui.add_space(8.0);
 
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let field = |ui: &mut Ui, title: &str, value: &mut String, hint: &str| {
-                ui.label(RichText::new(title).size(11.0).color(theme::muted()));
-                ui.add(
-                    TextEdit::singleline(value)
-                        .hint_text(hint)
-                        .desired_width(f32::INFINITY),
-                );
-            };
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.socks, false, "Порт → узел");
-                ui.selectable_value(&mut self.socks, true, "SOCKS");
+        // One scroll for the whole dock: the share card can be tall.
+        ScrollArea::vertical().show(ui, |ui| {
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                actions.extend(self.share.render(ui, connected).map(TunnelAction::Share));
             });
-            field(
-                ui,
-                "Локальный порт",
-                &mut self.local_port,
-                if self.socks { "1080" } else { "8080" },
-            );
-            if !self.socks {
-                field(
-                    ui,
-                    "Узел назначения (с сервера)",
-                    &mut self.host,
-                    "localhost",
-                );
-                field(ui, "Порт назначения", &mut self.remote_port, "80");
-            }
-            ui.add_space(4.0);
-            ui.add_enabled_ui(connected, |ui| {
-                if theme::primary_button(ui, "Открыть туннель").clicked() {
-                    let spec = if self.socks {
-                        TunnelSpec::socks(&self.local_port)
-                    } else {
-                        TunnelSpec::parse(&self.local_port, &self.host, &self.remote_port)
-                    };
-                    match spec {
-                        Ok(spec) => actions.extend(self.open(spec)),
-                        Err(message) => self.error = Some(message),
+            ui.add_space(8.0);
+
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let field = |ui: &mut Ui, title: &str, value: &mut String, hint: &str| {
+                    ui.label(RichText::new(title).size(11.0).color(theme::muted()));
+                    ui.add(
+                        TextEdit::singleline(value)
+                            .hint_text(hint)
+                            .desired_width(f32::INFINITY),
+                    );
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.kind, TunnelKind::Local, "Порт → узел");
+                    ui.selectable_value(&mut self.kind, TunnelKind::Remote, "Сервер → ко мне");
+                    ui.selectable_value(&mut self.kind, TunnelKind::Socks, "SOCKS");
+                });
+                match self.kind {
+                    TunnelKind::Local => {
+                        field(ui, "Локальный порт", &mut self.local_port, "8080");
+                        field(
+                            ui,
+                            "Узел назначения (с сервера)",
+                            &mut self.host,
+                            "localhost",
+                        );
+                        field(ui, "Порт назначения", &mut self.remote_port, "80");
+                    }
+                    TunnelKind::Remote => {
+                        field(ui, "Порт на сервере", &mut self.remote_port, "9000");
+                        field(ui, "Узел назначения (отсюда)", &mut self.host, "localhost");
+                        field(ui, "Порт назначения", &mut self.local_port, "3000");
+                        ui.label(
+                            RichText::new("Программы на сервере получат доступ к этому адресу.")
+                                .size(11.0)
+                                .color(theme::orange()),
+                        );
+                    }
+                    TunnelKind::Socks => {
+                        field(ui, "Локальный порт", &mut self.local_port, "1080");
                     }
                 }
+                ui.add_space(4.0);
+                ui.add_enabled_ui(connected, |ui| {
+                    if theme::primary_button(ui, "Открыть туннель").clicked() {
+                        let spec = match self.kind {
+                            TunnelKind::Local => {
+                                TunnelSpec::parse(&self.local_port, &self.host, &self.remote_port)
+                            }
+                            TunnelKind::Remote => {
+                                TunnelSpec::remote(&self.remote_port, &self.host, &self.local_port)
+                            }
+                            TunnelKind::Socks => TunnelSpec::socks(&self.local_port),
+                        };
+                        match spec {
+                            Ok(spec) => actions.extend(self.open(spec)),
+                            Err(message) => self.error = Some(message),
+                        }
+                    }
+                });
             });
-        });
-        if let Some(message) = &self.error {
-            ui.add(Label::new(RichText::new(message).size(11.5).color(theme::red())).wrap());
-        }
-        ui.add_space(8.0);
+            if let Some(message) = &self.error {
+                ui.add(Label::new(RichText::new(message).size(11.5).color(theme::red())).wrap());
+            }
+            ui.add_space(8.0);
 
-        ScrollArea::vertical().show(ui, |ui| {
             for tunnel in &mut self.tunnels {
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let local = format!("127.0.0.1:{}", tunnel.spec.local_port);
+                    let remote = tunnel.spec.kind == TunnelKind::Remote;
+                    let local = if remote {
+                        format!("127.0.0.1:{}", tunnel.spec.remote_port)
+                    } else {
+                        format!("127.0.0.1:{}", tunnel.spec.local_port)
+                    };
+                    if remote {
+                        ui.label(RichText::new("на сервере").size(11.0).color(theme::muted()));
+                    }
                     ui.label(RichText::new(&local).monospace().color(theme::fg()));
                     ui.label(
                         RichText::new(format!("→ {}", tunnel.spec.destination()))
@@ -215,7 +250,7 @@ impl TunnelUi {
                         }
                         if ui.button("Копировать адрес").clicked() {
                             ui.ctx().copy_text(match tunnel.spec.kind {
-                                TunnelKind::Local => local.clone(),
+                                TunnelKind::Local | TunnelKind::Remote => local.clone(),
                                 TunnelKind::Socks => format!("socks5h://{local}"),
                             });
                         }

@@ -12,6 +12,22 @@ fn main() {
     // identify this process as the askpass helper. `--askpass` is also
     // accepted for manual diagnostics. This mode runs before logging or GUI
     // initialisation and never prints secrets.
+    // Checked first: the proxy helper is a child of ssh and inherits the
+    // askpass variables. A server's prompt is one argument, never six.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if args.len() == 6 && args[0] == "--proxy" {
+        std::process::exit(
+            if ferrox::proxy::run_helper(&args[1..]) == ExitCode::SUCCESS {
+                0
+            } else {
+                1
+            },
+        );
+    }
+
     let askpass_mode = std::env::args_os().skip(1).any(|arg| arg == "--askpass")
         || (std::env::var_os("FERROX_ASKPASS_SOCKET").is_some()
             && std::env::var_os("FERROX_ASKPASS_TOKEN").is_some());

@@ -1,4 +1,4 @@
-//! The "import from MobaXterm" dialog.
+//! The session import dialog: MobaXterm export or `~/.ssh/config`.
 
 use std::path::PathBuf;
 
@@ -7,9 +7,18 @@ use eframe::egui::{Color32, Context, Id, Margin, Modal, RichText, TextEdit};
 use super::{dialog_frame, FerroxApp, ModalState};
 use crate::import::{self, Imported};
 use crate::session::expand_tilde;
-use crate::theme;
+use crate::{ssh_config, theme};
+
+const SSH_CONFIG: &str = "~/.ssh/config";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Moba,
+    OpenSsh,
+}
 
 pub(super) struct ImportState {
+    source: Source,
     path: String,
     user: String,
     preview: Option<Result<Imported, String>>,
@@ -18,6 +27,7 @@ pub(super) struct ImportState {
 impl ImportState {
     pub(super) fn new(file: Option<PathBuf>) -> Self {
         let mut state = Self {
+            source: Source::Moba,
             path: file
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default(),
@@ -32,7 +42,10 @@ impl ImportState {
 
     fn load(&mut self) {
         let path = expand_tilde(self.path.trim());
-        self.preview = Some(import::read(&path, &self.user));
+        self.preview = Some(match self.source {
+            Source::Moba => import::read(&path, &self.user),
+            Source::OpenSsh => ssh_config::read(&path, &self.user),
+        });
     }
 }
 
@@ -51,23 +64,40 @@ impl FerroxApp {
             .show(ctx, |ui| {
                 ui.set_width(520.0);
                 ui.label(
-                    RichText::new("Импорт из MobaXterm")
+                    RichText::new("Импорт сессий")
                         .size(20.0)
                         .color(theme::fg()),
                 );
-                ui.label(
-                    RichText::new(
-                        "Файл .mxtsessions можно перетащить в окно. Берутся только SSH-сессии: адрес, порт, пользователь и папка. Пароли не читаются.",
-                    )
-                    .size(12.5)
-                    .color(theme::muted()),
-                );
+                let before = state.source;
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut state.source, Source::Moba, "MobaXterm");
+                    ui.selectable_value(&mut state.source, Source::OpenSsh, "OpenSSH (~/.ssh/config)");
+                });
+                if before != state.source {
+                    state.preview = None;
+                    state.path = if state.source == Source::OpenSsh {
+                        SSH_CONFIG.to_owned()
+                    } else {
+                        String::new()
+                    };
+                    if state.source == Source::OpenSsh {
+                        state.load();
+                    }
+                }
+                let about = match state.source {
+                    Source::Moba => "Файл .mxtsessions можно перетащить в окно. Берутся только SSH-сессии: адрес, порт, пользователь и папка. Пароли не читаются.",
+                    Source::OpenSsh => "Берутся блоки Host: адрес, порт, пользователь, ключ и ProxyJump. Файл только читается, команды из него не выполняются. Сессии попадут в папку «SSH config».",
+                };
+                ui.label(RichText::new(about).size(12.5).color(theme::muted()));
                 ui.add_space(6.0);
                 ui.label(RichText::new("Файл").size(12.0).color(theme::muted()));
                 let mut changed = ui
                     .add(
                         TextEdit::singleline(&mut state.path)
-                            .hint_text("~/Downloads/MobaXterm Sessions.mxtsessions")
+                            .hint_text(match state.source {
+                                Source::Moba => "~/Downloads/MobaXterm Sessions.mxtsessions",
+                                Source::OpenSsh => SSH_CONFIG,
+                            })
                             .desired_width(f32::INFINITY)
                             .margin(Margin::symmetric(10, 7)),
                     )
@@ -104,6 +134,9 @@ impl FerroxApp {
                             (found.invalid, "С недопустимыми данными пропущено"),
                             (found.without_user, "Получат пользователя по умолчанию"),
                             (found.with_key, "С ключом (путь нужно указать заново)"),
+                            (found.unsupported_proxy, "Пропущено с ProxyCommand или цепочкой прокси"),
+                            (found.match_blocks, "Блоков Match не учтено"),
+                            (found.lost_keys, "Путь к ключу не разобран, выберите заново"),
                         ] {
                             if count > 0 {
                                 lines.push(format!("{what}: {count}."));

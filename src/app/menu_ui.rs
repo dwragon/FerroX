@@ -34,6 +34,7 @@ pub(super) enum Cmd {
     Dock(LeftDock),
     Split(Split),
     MultiExec,
+    MultiCommand,
     Settings,
     About,
     LogFolder,
@@ -101,7 +102,7 @@ impl FerroxApp {
             Cmd::ToggleLog if on_terminal => self.toggle_tab_log(now),
             Cmd::CloseTab if on_terminal => {
                 if let Some(id) = current {
-                    self.request_close_tab(id);
+                    self.request_close_tab(id, now);
                 }
             }
             Cmd::Duplicate if on_terminal => {
@@ -134,15 +135,11 @@ impl FerroxApp {
                 self.home = false;
                 self.focus_terminal = true;
             }
-            Cmd::MultiExec => {
-                self.multiexec = !self.multiexec && self.tabs.len() > 1;
-                if self.tabs.len() < 2 {
-                    self.set_toast("Для MultiExec откройте хотя бы две вкладки.", false, now);
-                }
-            }
+            Cmd::MultiExec => self.toggle_multiexec(now),
             Cmd::Settings => self.open_settings(),
             Cmd::About => self.modal = ModalState::About,
             Cmd::LogFolder => self.open_log_folder(now),
+            Cmd::MultiCommand => self.open_multi_command(now),
             Cmd::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
             _ => {}
         }
@@ -234,7 +231,7 @@ impl FerroxApp {
                 ui.set_min_width(300.0);
                 item(ui, "Новая сессия…", none(), Cmd::NewSession);
                 item(ui, "Быстрый SSH…", none(), Cmd::QuickSsh);
-                item(ui, "Импорт из MobaXterm…", none(), Cmd::Import);
+                item(ui, "Импорт сессий…", none(), Cmd::Import);
                 ui.separator();
                 item(
                     ui,
@@ -280,7 +277,19 @@ impl FerroxApp {
             ui.menu_button("Инструменты", |ui| {
                 ui.set_min_width(240.0);
                 item(ui, "Туннели", none(), Cmd::Dock(LeftDock::Tunnels));
+                item(
+                    ui,
+                    "Интернет через мой ПК",
+                    none(),
+                    Cmd::Dock(LeftDock::Tunnels),
+                );
                 item(ui, "Проводник SFTP", none(), Cmd::Dock(LeftDock::Sftp));
+                item(
+                    ui,
+                    "Команда на нескольких серверах…",
+                    none(),
+                    Cmd::MultiCommand,
+                );
                 item(ui, "Папка логов", none(), Cmd::LogFolder);
             });
             ui.menu_button("Настройки", |ui| {
@@ -496,7 +505,9 @@ impl FerroxApp {
                                 None => "",
                             }
                         );
-                        tab_frame(active).show(ui, |ui| {
+                        let environment = self.tab_environment(index);
+                        let mark = self.tab_mark(tab.id);
+                        let frame = tab_frame(active).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 let (dot, _) =
@@ -511,7 +522,33 @@ impl FerroxApp {
                                 if label.clicked() {
                                     select = Some(index);
                                 }
+                                if let Some(badge) = environment.badge() {
+                                    ui.label(
+                                        RichText::new(badge)
+                                            .strong()
+                                            .size(9.5)
+                                            .color(super::env_ui::color(environment)),
+                                    );
+                                }
                                 label.context_menu(|ui| {
+                                    if ui.button("Переименовать…").clicked() {
+                                        actions.push(Action::RenameTab(tab.id));
+                                        ui.close_menu();
+                                    }
+                                    if let Some(color) =
+                                        super::tab_marks::color_menu(ui, mark.color)
+                                    {
+                                        actions.push(Action::ColorTab(tab.id, color));
+                                    }
+                                    let pin = if mark.pinned {
+                                        "Открепить"
+                                    } else {
+                                        "Закрепить"
+                                    };
+                                    if ui.button(pin).clicked() {
+                                        actions.push(Action::PinTab(tab.id));
+                                        ui.close_menu();
+                                    }
                                     if ui.button("Дублировать").clicked() {
                                         actions.push(Action::DuplicateTab(tab.id));
                                         ui.close_menu();
@@ -521,16 +558,29 @@ impl FerroxApp {
                                         ui.close_menu();
                                     }
                                 });
-                                let cross = theme::icon(icon::X, 11.0, theme::faint());
+                                let (glyph, tip, action) = if mark.pinned {
+                                    (icon::PUSH_PIN, "Открепить", Action::PinTab(tab.id))
+                                } else {
+                                    (icon::X, "Закрыть вкладку", Action::RequestCloseTab(tab.id))
+                                };
+                                let button = theme::icon(glyph, 11.0, theme::faint());
                                 if ui
-                                    .add(egui::Button::new(cross).frame(false))
-                                    .on_hover_text("Закрыть вкладку")
+                                    .add(egui::Button::new(button).frame(false))
+                                    .on_hover_text(tip)
                                     .clicked()
                                 {
-                                    actions.push(Action::RequestCloseTab(tab.id));
+                                    actions.push(action);
                                 }
                             });
                         });
+                        if let Some(tint) = super::tab_marks::color(mark.color) {
+                            let rect = frame.response.rect;
+                            let line = egui::Rect::from_min_max(
+                                egui::pos2(rect.left() + 4.0, rect.bottom() - 3.0),
+                                egui::pos2(rect.right() - 4.0, rect.bottom()),
+                            );
+                            ui.painter().rect_filled(line, 1.0, tint);
+                        }
                     }
                     let plus = theme::icon(icon::PLUS, 14.0, theme::muted());
                     if ui

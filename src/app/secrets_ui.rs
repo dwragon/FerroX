@@ -9,7 +9,7 @@ use std::thread;
 use eframe::egui::{Context, RichText, Ui};
 use zeroize::Zeroizing;
 
-use super::{CredentialsState, FerroxApp, ModalState};
+use super::{keepass_ui, CredentialsState, FerroxApp, ModalState};
 use crate::backend::WorkerEvent;
 use crate::secrets;
 use crate::session::{AuthMethod, Connection, Profile};
@@ -42,7 +42,7 @@ pub(super) struct Keyring {
     had_saved: (bool, bool),
 }
 
-fn targets(profile: &Profile) -> (Option<String>, Option<String>) {
+pub(super) fn targets(profile: &Profile) -> (Option<String>, Option<String>) {
     let main = match &profile.connection {
         Connection::Ssh {
             host,
@@ -67,6 +67,15 @@ fn targets(profile: &Profile) -> (Option<String>, Option<String>) {
 }
 
 impl Keyring {
+    /// Leave this secret out of what is saved after the login.
+    pub(super) fn forget_target(&mut self, jump: bool) {
+        if jump {
+            self.jump_target = None;
+        } else {
+            self.target = None;
+        }
+    }
+
     /// What to do once the login with these secrets has succeeded.
     pub(super) fn changes(&self, secret: Option<&str>, jump_secret: &str) -> Vec<Change> {
         let mut changes = Vec::new();
@@ -242,7 +251,8 @@ impl FerroxApp {
         keyring: Keyring,
         now: f64,
     ) {
-        let credentials = CredentialsState {
+        let mut credentials = CredentialsState {
+            external: keepass_ui::External::new(profile.keepass),
             keyring,
             profile: profile.clone(),
             password: String::new(),
@@ -254,10 +264,33 @@ impl FerroxApp {
             .vault_targets()
             .iter()
             .any(|t| self.ask_again.contains(t));
-        if credentials.complete() && !rejected {
+        let failed_before = keepass_ui::secret_targets(profile)
+            .iter()
+            .any(|t| self.ask_again.contains(t));
+        if profile.keepass && !failed_before && crate::keepass::available() {
+            credentials.ask_keepass(ctx, self.keepass_path());
+            self.modal = ModalState::Credentials(credentials);
+        } else if credentials.complete() && !rejected {
             self.submit_credentials(ctx, credentials, now);
         } else {
             self.modal = ModalState::Credentials(credentials);
+        }
+    }
+
+    pub(super) fn keepass_path(&self) -> std::path::PathBuf {
+        self.vault_path.with_file_name("keepass.toml")
+    }
+
+    fn remember_keepass_choice(&mut self, credentials: &CredentialsState) {
+        let always = credentials.external.always;
+        let Some(mut saved) = self.repo.get(credentials.profile.id).cloned() else {
+            return;
+        };
+        if saved.keepass != always {
+            saved.keepass = always;
+            if let Err(error) = self.repo.update(saved) {
+                tracing::warn!(%error, "cannot save the KeePassXC choice");
+            }
         }
     }
 
@@ -273,8 +306,13 @@ impl FerroxApp {
         mut credentials: CredentialsState,
         now: f64,
     ) {
+        let from_keepass = credentials.apply_keepass();
+        self.remember_keepass_choice(&credentials);
         credentials.apply_saved();
-        let used = credentials.vault_targets();
+        let mut used = credentials.vault_targets();
+        if from_keepass {
+            used.extend(keepass_ui::secret_targets(&credentials.profile));
+        }
         let id = self.next_tab_id;
         match credentials.profile.connection {
             Connection::Desktop(_) => self.submit_desktop(ctx, credentials, now),

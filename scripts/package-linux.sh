@@ -21,7 +21,7 @@ install -m 755 "$BIN" "$STAGE/ferrox"
 install -m 755 "$ROOT/packaging/install.sh" "$STAGE/install.sh"
 install -m 644 "$ROOT/packaging/io.ferrox.FerroX.desktop" "$STAGE/io.ferrox.FerroX.desktop"
 install -m 644 "$ROOT/assets/icon.png" "$STAGE/io.ferrox.FerroX.png"
-install -m 644 "$ROOT/README.md" "$ROOT/SECURITY.md" "$ROOT/LICENSE" "$STAGE/"
+install -m 644 "$ROOT/README.md" "$ROOT/SECURITY.md" "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$STAGE/"
 cp -R "$ROOT/docs" "$ROOT/examples" "$STAGE/"
 
 tar -C "$ROOT/dist" -czf "$ROOT/dist/$NAME.tar.gz" "$NAME"

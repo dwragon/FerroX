@@ -12,7 +12,7 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::term::search::RegexSearch;
+use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 use alacritty_terminal::term::{Config, Osc52, RenderableContent, Term, TermMode};
 use alacritty_terminal::vte::ansi::{
     Color as VteColor, CursorShape, CursorStyle, NamedColor, Processor, Rgb,
@@ -136,6 +136,21 @@ impl EventListener for UiEventListener {
             _ => {}
         }
     }
+}
+
+/// Counting stops here; a longer scrollback shows "N+".
+const MAX_COUNTED_MATCHES: usize = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchOutcome {
+    NotFound,
+    BadPattern,
+    /// `index` is 1-based; 0 when the match lies beyond the counted ones.
+    Found {
+        index: usize,
+        total: usize,
+        more: bool,
+    },
 }
 
 pub struct TerminalBuffer {
@@ -437,20 +452,26 @@ impl TerminalBuffer {
     }
 
     /// Select the next occurrence of `query`, older or newer than the current
-    /// selection, and scroll to it. Plain text; upper case makes it exact.
-    pub fn find(&mut self, query: &str, older: bool) -> bool {
-        let mut pattern = String::with_capacity(query.len());
-        for c in query.chars() {
-            if r"\.+*?()|[]{}^$#&-~".contains(c) {
-                pattern.push('\\');
+    /// selection, and scroll to it. Upper case makes the search exact; without
+    /// `regex` every character stands for itself.
+    pub fn find(&mut self, query: &str, older: bool, regex: bool) -> SearchOutcome {
+        let pattern = if regex {
+            query.to_owned()
+        } else {
+            let mut pattern = String::with_capacity(query.len());
+            for c in query.chars() {
+                if r"\.+*?()|[]{}^$#&-~".contains(c) {
+                    pattern.push('\\');
+                }
+                pattern.push(c);
             }
-            pattern.push(c);
-        }
+            pattern
+        };
         if pattern.is_empty() {
-            return false;
+            return SearchOutcome::NotFound;
         }
         let Ok(mut regex) = RegexSearch::new(&pattern) else {
-            return false;
+            return SearchOutcome::BadPattern;
         };
         let selected = self
             .term
@@ -479,15 +500,31 @@ impl TerminalBuffer {
             .term
             .search_next(&mut regex, origin, direction, Side::Left, None)
         else {
-            return false;
+            return SearchOutcome::NotFound;
         };
+        // Where this match stands among all of them, oldest first.
+        let top = Point::new(self.term.topmost_line(), Column(0));
+        let bottom = Point::new(self.term.bottommost_line(), self.term.last_column());
+        let (mut index, mut total) = (0, 0);
+        for one in RegexIter::new(top, bottom, Direction::Right, &self.term, &mut regex)
+            .take(MAX_COUNTED_MATCHES)
+        {
+            total += 1;
+            if one.start() == found.start() {
+                index = total;
+            }
+        }
         let mut selection = Selection::new(SelectionType::Simple, *found.start(), Side::Left);
         selection.update(*found.end(), Side::Right);
         self.term.selection = Some(selection);
         self.term.scroll_to_point(*found.start());
         self.generation = self.generation.wrapping_add(1);
         self.wake_ui();
-        true
+        SearchOutcome::Found {
+            index,
+            total,
+            more: total >= MAX_COUNTED_MATCHES,
+        }
     }
 
     pub fn set_selection(&mut self, row_a: u16, col_a: u16, row_b: u16, col_b: u16) {
@@ -925,15 +962,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_walks_through_matches_literally() {
+    fn search_walks_through_matches_and_counts_them() {
         let mut term = TerminalBuffer::new();
         term.process(b"one a.b\r\nabb two\r\nthree a.b");
-        assert!(term.find("a.b", true));
+        let found = |index, total| SearchOutcome::Found {
+            index,
+            total,
+            more: false,
+        };
+        assert_eq!(term.find("a.b", true, false), found(2, 2));
         let newest = term.term.selection.as_ref().unwrap().to_range(&term.term);
-        assert!(term.find("a.b", true));
+        assert_eq!(term.find("a.b", true, false), found(1, 2));
         let older = term.term.selection.as_ref().unwrap().to_range(&term.term);
         assert!(older.unwrap().start < newest.unwrap().start);
-        assert!(!term.find("absent", true));
+        assert_eq!(term.find("absent", true, false), SearchOutcome::NotFound);
+        term.term.selection = None;
+        assert_eq!(term.find("a.b", false, true), found(1, 3));
+        assert_eq!(term.find("a(", false, true), SearchOutcome::BadPattern);
     }
 
     fn mods(ctrl: bool, shift: bool, alt: bool) -> Modifiers {

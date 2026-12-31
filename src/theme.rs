@@ -340,7 +340,9 @@ fn visuals() -> Visuals {
     } else {
         Visuals::dark()
     };
-    v.override_text_color = Some(fg());
+    // No `override_text_color`: it also paints field hints like typed text.
+    // Every widget state below already uses `fg()`.
+    v.override_text_color = None;
     v.panel_fill = bg_app();
     v.window_fill = bg_surface();
     v.window_stroke = Stroke::new(1.0_f32, border());

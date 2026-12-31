@@ -22,8 +22,8 @@ use crate::local::spawn_local;
 use crate::macros::MacroRepo;
 use crate::sanitize::display_text;
 use crate::session::{
-    default_store_path, AuthMethod, Connection, Desktop, DesktopKind, Ftp, JumpHost, Profile,
-    Serial, SessionRepo, X11Mode,
+    default_store_path, AuthMethod, Connection, Desktop, DesktopKind, Environment, Ftp, JumpHost,
+    Profile, Serial, SessionRepo, X11Mode,
 };
 use crate::sessionlog::{settings_path, Settings};
 use crate::sftp::SftpCommand;
@@ -37,16 +37,22 @@ use crate::theme;
 use crate::tunnel_ui::TunnelUi;
 
 mod desktop_ui;
+mod env_ui;
+mod folder_open;
 mod folders_ui;
 mod import_ui;
+mod keepass_ui;
+mod keys_ui;
 mod logging_ui;
 mod macros_ui;
 mod menu_ui;
 mod monitor_ui;
+mod multicmd_ui;
 mod net_ui;
 mod secrets_ui;
 mod serial_ui;
 mod settings_ui;
+mod tab_marks;
 mod upkeep_ui;
 mod vault_ui;
 mod workspace;
@@ -140,6 +146,7 @@ struct EditorState {
     /// Existing folders, offered next to the folder field.
     folders: Vec<String>,
     jump: JumpFields,
+    proxy: net_ui::ProxyFields,
     x11: X11Mode,
     domain: String,
     clipboard: bool,
@@ -149,6 +156,8 @@ struct EditorState {
     serial: Serial,
     baud: String,
     tunnels: Vec<crate::tunnel::TunnelSpec>,
+    environment: Environment,
+    keepass: bool,
     mode: EditorMode,
     kind: EditorKind,
     name: String,
@@ -178,6 +187,7 @@ impl EditorState {
                 auth: AuthChoice::Agent,
                 key_path: String::new(),
             },
+            proxy: Default::default(),
             x11: X11Mode::Off,
             domain: String::new(),
             clipboard: false,
@@ -186,6 +196,8 @@ impl EditorState {
             serial: Serial::default(),
             baud: "115200".into(),
             tunnels: Vec::new(),
+            environment: Environment::None,
+            keepass: false,
             mode: EditorMode::New,
             kind: EditorKind::Ssh,
             name: String::new(),
@@ -213,6 +225,9 @@ impl EditorState {
         state.mode = EditorMode::Edit(profile.id);
         state.name = profile.name.clone();
         state.tunnels = profile.tunnels.clone();
+        state.environment = profile.environment;
+        state.keepass = profile.keepass;
+        state.proxy = net_ui::ProxyFields::from(profile.proxy.as_ref());
         state.x11 = profile.x11;
         if let Some(jump) = &profile.jump {
             let fields = &mut state.jump;
@@ -407,7 +422,13 @@ impl EditorState {
                 name = format!("{} {}", desktop.kind.label(), desktop.host);
             }
         }
+        let proxy = if self.kind == EditorKind::Ssh {
+            self.proxy.to_config()?
+        } else {
+            None
+        };
         let profile = Profile {
+            proxy,
             jump,
             x11: if self.kind == EditorKind::Ssh {
                 self.x11
@@ -415,6 +436,8 @@ impl EditorState {
                 X11Mode::Off
             },
             tunnels: self.tunnels.clone(),
+            environment: self.environment,
+            keepass: self.keepass,
             id: match self.mode {
                 EditorMode::Edit(id) => id,
                 _ => 0,
@@ -436,6 +459,7 @@ struct CredentialsState {
     jump_secret: String,
     show_secret: bool,
     keyring: secrets_ui::Keyring,
+    external: keepass_ui::External,
 }
 
 impl Drop for CredentialsState {
@@ -450,6 +474,7 @@ enum ModalState {
     AskLogging,
     Vault(vault_ui::VaultState),
     Folder(folders_ui::FolderDialog),
+    KeySetup(keys_ui::KeyDialog),
     Settings(settings_ui::SettingsState),
     /// Asked before a protocol that sends the password unencrypted.
     Cleartext {
@@ -460,6 +485,18 @@ enum ModalState {
     Macro(macros_ui::MacroEditor),
     ConfirmRunMacro {
         id: u64,
+    },
+    ConfirmMultiExec {
+        production: Vec<String>,
+    },
+    RenameTab {
+        tab_id: u64,
+        name: String,
+    },
+    MultiCommand(multicmd_ui::MultiCommand),
+    ConfirmOpenFolder {
+        folder: String,
+        count: usize,
     },
     ConfirmDeleteMacro {
         id: u64,
@@ -503,6 +540,11 @@ enum Action {
     ConnectAsking(u64),
     MoveToFolder(u64, Option<String>),
     Folder(folders_ui::FolderDialog),
+    SetupKey(u64),
+    OpenFolder(String),
+    RenameTab(u64),
+    ColorTab(u64, u8),
+    PinTab(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -526,6 +568,7 @@ enum CredentialOutcome {
     Keep,
     Cancel,
     Submit,
+    Keepass,
 }
 
 pub struct FerroxApp {
@@ -547,6 +590,12 @@ pub struct FerroxApp {
     left_dock: LeftDock,
     /// MobaXterm-style MultiExec: input goes to every connected terminal.
     multiexec: bool,
+    /// Production servers were explicitly added to MultiExec.
+    multiexec_production: bool,
+    /// Sessions of a folder that still have to be opened.
+    folder_queue: VecDeque<u64>,
+    /// Tabs opened from that queue which may still be logging in.
+    folder_launched: Vec<u64>,
     /// The home tab is shown instead of the terminals.
     home: bool,
     /// Text of the quick connect field.
@@ -569,6 +618,10 @@ pub struct FerroxApp {
     clock: f64,
     /// Finished tab that the next opened one takes the place of.
     replace_tab: Option<u64>,
+    /// Names, colours and pins by tab id.
+    tab_marks: std::collections::HashMap<u64, tab_marks::TabMark>,
+    /// Mark for the tab that is about to be restored.
+    pending_mark: Option<(u64, tab_marks::TabMark)>,
     openssh: Result<OpenSshVersion, String>,
     quit_allowed: bool,
 }
@@ -598,6 +651,9 @@ impl FerroxApp {
             collapsed_groups: BTreeSet::new(),
             left_dock: LeftDock::Sessions,
             multiexec: false,
+            multiexec_production: false,
+            folder_queue: VecDeque::new(),
+            folder_launched: Vec::new(),
             home: false,
             quick: String::new(),
             keyring: crate::secrets::available(),
@@ -612,6 +668,8 @@ impl FerroxApp {
             settings: Settings::load(&settings_path()),
             clock: 0.0,
             replace_tab: None,
+            tab_marks: Default::default(),
+            pending_mark: None,
             openssh,
             quit_allowed: false,
         };
@@ -829,10 +887,12 @@ impl FerroxApp {
                 known_hosts: known_hosts.clone(),
                 jump: None,
                 x11: X11Mode::Off,
+                proxy: None,
             })
         });
         let options = SshConnectOptions {
             x11: profile.x11,
+            proxy: profile.proxy.clone(),
             jump,
             host: host.clone(),
             port: *port,
@@ -1006,6 +1066,7 @@ impl FerroxApp {
         tab.sftp.cancel_transfer();
         tab.sftp_tx.take();
         self.host_prompts.retain(|prompt| prompt.tab_id != tab_id);
+        self.tab_marks.remove(&tab_id);
         if self.tabs.is_empty() {
             self.active_tab = 0;
             self.left_dock = LeftDock::Sessions;
@@ -1034,11 +1095,16 @@ impl FerroxApp {
             tab.sftp_tx.take();
         }
         self.host_prompts.clear();
+        self.tab_marks.clear();
         self.active_tab = 0;
         self.left_dock = LeftDock::Sessions;
     }
 
-    fn request_close_tab(&mut self, tab_id: u64) {
+    fn request_close_tab(&mut self, tab_id: u64, now: f64) {
+        if self.tab_mark(tab_id).pinned {
+            self.set_toast("Вкладка закреплена: сначала открепите её.", false, now);
+            return;
+        }
         if let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) {
             self.modal = ModalState::ConfirmClose {
                 tab_id,
@@ -1083,6 +1149,32 @@ impl FerroxApp {
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
                         tab.tunnels.finished(id, add, result);
                     }
+                    ctx.request_repaint();
+                }
+                Ok(WorkerEvent::PqSupport {
+                    profile_id,
+                    support,
+                }) => {
+                    self.pq_support_found(profile_id, support);
+                    ctx.request_repaint();
+                }
+                Ok(WorkerEvent::KeySetup {
+                    profile_id,
+                    path,
+                    passphrase,
+                    result,
+                }) => {
+                    let now = ctx.input(|input| input.time);
+                    self.key_setup_done(profile_id, path, passphrase, result, now);
+                    ctx.request_repaint();
+                }
+                Ok(WorkerEvent::Share {
+                    tab_id,
+                    ticket,
+                    local_port,
+                    result,
+                }) => {
+                    self.share_published(ctx, tab_id, ticket, local_port, result);
                     ctx.request_repaint();
                 }
                 Ok(WorkerEvent::Keyring(error)) => {
@@ -1328,23 +1420,7 @@ impl FerroxApp {
 
     /// Tabs that receive keyboard input right now.
     fn input_targets(&self) -> Vec<usize> {
-        if !self.multiexec {
-            return vec![self.active_tab];
-        }
-        (0..self.tabs.len())
-            .filter(|&index| {
-                !matches!(
-                    self.tabs[index].origin.connection,
-                    Connection::Desktop(_) | Connection::Ftp(_)
-                )
-            })
-            .filter(|&index| {
-                self.tabs[index]
-                    .terminal
-                    .lock()
-                    .is_ok_and(|term| matches!(term.status(), SessionStatus::Connected))
-            })
-            .collect()
+        self.broadcast_targets(self.active_tab)
     }
 
     fn bracketed_paste(&self, index: usize) -> bool {
@@ -1356,15 +1432,21 @@ impl FerroxApp {
         })
     }
 
-    /// Ask first when pasted line breaks would run commands immediately, or
-    /// when several servers would receive them.
+    /// Ask first when pasted line breaks would run commands immediately, when
+    /// several servers would receive them, when the text has hidden characters
+    /// or when it goes to a production server.
     fn request_paste(&mut self, text: Zeroizing<String>) {
         if text.is_empty() {
             return;
         }
         let targets = self.input_targets();
         let multiline = text.contains(['\n', '\r']);
-        if multiline && (targets.len() > 1 || targets.iter().any(|&i| !self.bracketed_paste(i))) {
+        let runs_at_once =
+            multiline && (targets.len() > 1 || targets.iter().any(|&i| !self.bracketed_paste(i)));
+        if runs_at_once
+            || crate::sanitize::hidden_count(&text) > 0
+            || targets.iter().any(|&i| self.is_production(i))
+        {
             self.modal = ModalState::ConfirmPaste { text };
         } else {
             self.send_paste(&text);
@@ -1435,7 +1517,10 @@ impl FerroxApp {
                         };
                     }
                 }
-                Action::RequestCloseTab(id) => self.request_close_tab(id),
+                Action::RequestCloseTab(id) => self.request_close_tab(id, now),
+                Action::RenameTab(id) => self.open_rename_tab(id),
+                Action::ColorTab(id, color) => self.set_tab_color(id, color),
+                Action::PinTab(id) => self.toggle_pin(id),
                 Action::DuplicateTab(id) => self.duplicate_tab(ctx, id, now),
                 Action::ReconnectTab(id) => self.reconnect_tab(ctx, id, now),
                 Action::NewSessionIn(folder) => {
@@ -1457,6 +1542,8 @@ impl FerroxApp {
                 Action::Folder(dialog) => {
                     self.modal = ModalState::Folder(dialog);
                 }
+                Action::SetupKey(id) => self.open_key_dialog(ctx, id, now),
+                Action::OpenFolder(folder) => self.request_open_folder(folder, now),
                 Action::ToggleGroup(group) => {
                     if !self.collapsed_groups.remove(&group) {
                         self.collapsed_groups.insert(group);
@@ -1706,24 +1793,32 @@ impl FerroxApp {
             return self.welcome_ui(ui);
         }
         self.multiexec &= self.tabs.len() > 1;
+        self.multiexec_production &= self.multiexec;
 
         if self.multiexec {
             let count = self.input_targets().len();
+            let text = if !self.multiexec_production && self.is_production(self.active_tab) {
+                "MultiExec: эта вкладка — production, ввод из неё идёт только в неё".to_owned()
+            } else {
+                format!(
+                    "MultiExec: ввод (включая пароли) уходит в терминалы: {count}{}",
+                    if self.multiexec_production {
+                        ", включая production"
+                    } else {
+                        ""
+                    }
+                )
+            };
             Frame::new()
                 .fill(theme::orange())
                 .inner_margin(Margin::symmetric(14, 4))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(format!(
-                            "MultiExec: ввод (включая пароли) уходит в терминалы: {count}"
-                        ))
-                        .size(12.0)
-                        .color(theme::bg_deep()),
-                    );
+                    ui.label(RichText::new(text).size(12.0).color(theme::bg_deep()));
                 });
         }
 
+        self.production_bar(ui);
         self.macro_bar(ui, now);
         self.session_bars(ui, ctx, now);
         self.serial_bar(ui);
@@ -1772,7 +1867,7 @@ impl FerroxApp {
                     ui.add(
                         Label::new(
                             RichText::new(format!(
-                                "Ключ получен через промежуточный сервер {via}. При первом подключении он мог бы подменить ключ, поэтому обязательно сверьте отпечаток."
+                                "Ключ получен через {via}. При первом подключении он мог бы подменить ключ, поэтому обязательно сверьте отпечаток."
                             ))
                             .size(12.5)
                             .color(theme::orange()),
@@ -1880,17 +1975,27 @@ impl FerroxApp {
                 }
             }
             ModalState::Credentials(mut credentials) => {
-                let outcome = render_credentials_modal(ctx, &mut credentials);
+                let outcome = if credentials.poll_keepass() {
+                    CredentialOutcome::Submit
+                } else {
+                    render_credentials_modal(ctx, &mut credentials)
+                };
                 match outcome {
                     CredentialOutcome::Keep => self.modal = ModalState::Credentials(credentials),
                     CredentialOutcome::Cancel => {
                         self.replace_tab = None;
+                        // Declining one login stops a "open the folder" run.
+                        self.folder_queue.clear();
                         credentials.password.zeroize();
                         credentials.passphrase.zeroize();
                         credentials.jump_secret.zeroize();
                         self.focus_terminal = true;
                     }
                     CredentialOutcome::Submit => self.submit_credentials(ctx, credentials, now),
+                    CredentialOutcome::Keepass => {
+                        credentials.ask_keepass(ctx, self.keepass_path());
+                        self.modal = ModalState::Credentials(credentials);
+                    }
                     CredentialOutcome::Unlock => {
                         self.unlock_then(Some(credentials.profile.clone()))
                     }
@@ -1898,6 +2003,8 @@ impl FerroxApp {
             }
             ModalState::ConfirmClose { tab_id, title } => {
                 let mut decision: Option<bool> = None;
+                let index = self.tabs.iter().position(|tab| tab.id == tab_id);
+                let production = self.production_titles(&index.into_iter().collect::<Vec<_>>());
                 let response = Modal::new(Id::new("ferrox_confirm_close"))
                     .backdrop_color(Color32::from_black_alpha(160))
                     .frame(dialog_frame())
@@ -1908,6 +2015,7 @@ impl FerroxApp {
                                 .size(20.0)
                                 .color(theme::fg()),
                         );
+                        env_ui::production_warning(ui, &production);
                         ui.label(
                             RichText::new(format!(
                                 "«{}» будет отключена, а её вкладка закрыта.",
@@ -1940,12 +2048,14 @@ impl FerroxApp {
             ModalState::ConfirmQuit => {
                 let mut decision: Option<bool> = None;
                 let count = self.tabs.len();
+                let production = self.production_titles(&(0..count).collect::<Vec<_>>());
                 let response = Modal::new(Id::new("ferrox_confirm_quit"))
                     .backdrop_color(Color32::from_black_alpha(160))
                     .frame(dialog_frame())
                     .show(ctx, |ui| {
                         ui.set_width(440.0);
                         ui.label(RichText::new("Выйти из FerroX?").size(20.0).color(theme::fg()));
+                        env_ui::production_warning(ui, &production);
                         ui.label(
                             RichText::new(format!(
                                 "Открыто вкладок: {count}. SSH-соединения ControlMaster и локальные оболочки будут закрыты."
@@ -2016,37 +2126,43 @@ impl FerroxApp {
             }
             ModalState::ConfirmPaste { text } => {
                 let mut decision: Option<bool> = None;
-                let count = self.input_targets().len();
+                let targets = self.input_targets();
+                let count = targets.len();
+                let production = self.production_titles(&targets);
+                let hidden = crate::sanitize::hidden_count(&text);
+                let lines = text.lines().count();
                 let response = Modal::new(Id::new("ferrox_confirm_paste"))
                     .backdrop_color(Color32::from_black_alpha(160))
                     .frame(dialog_frame())
                     .show(ctx, |ui| {
                         ui.set_width(520.0);
                         ui.label(
-                            RichText::new("Вставить несколько строк?")
+                            RichText::new("Вставить в терминал?")
                                 .size(20.0)
                                 .color(theme::fg()),
                         );
+                        env_ui::production_warning(ui, &production);
                         ui.label(
                             RichText::new(format!(
-                                "Строк: {}. Терминалов: {count}. Команды могут выполниться сразу.",
-                                text.lines().count()
+                                "Строк: {lines}. Терминалов: {count}. Команды могут выполниться сразу."
                             ))
                             .size(13.0)
                             .color(theme::orange()),
                         );
-                        ui.add_space(6.0);
-                        for line in text.lines().take(10) {
-                            ui.add(
-                                Label::new(
-                                    RichText::new(display_text(line, 120))
-                                        .monospace()
-                                        .size(12.0),
-                                )
-                                .truncate(),
+                        if hidden > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Скрытых или обманчивых символов: {hidden}. Они показаны как ⟨U+…⟩ и будут переданы как есть."
+                                ))
+                                .size(13.0)
+                                .color(theme::red()),
                             );
                         }
-                        if text.lines().count() > 10 {
+                        ui.add_space(6.0);
+                        for line in crate::sanitize::reveal_lines(&text, 10, 120) {
+                            ui.add(Label::new(RichText::new(line).monospace().size(12.0)).truncate());
+                        }
+                        if lines > 10 {
                             ui.label("…");
                         }
                         ui.add_space(8.0);
@@ -2073,8 +2189,15 @@ impl FerroxApp {
                 }
             }
             ModalState::Import(state) => self.import_modal(ctx, state, now),
+            ModalState::ConfirmMultiExec { production } => self.multiexec_modal(ctx, production),
+            ModalState::MultiCommand(state) => self.multi_command_modal(ctx, state),
+            ModalState::RenameTab { tab_id, name } => self.rename_tab_modal(ctx, tab_id, name),
+            ModalState::ConfirmOpenFolder { folder, count } => {
+                self.open_folder_modal(ctx, folder, count)
+            }
             ModalState::Vault(state) => self.vault_modal(ctx, state, now),
             ModalState::Folder(dialog) => self.folder_modal(ctx, dialog),
+            ModalState::KeySetup(dialog) => self.key_modal(ctx, dialog),
             ModalState::AskLogging => self.logging_question_modal(ctx, now),
             ModalState::Settings(state) => self.settings_modal(ctx, state, now),
             ModalState::About => self.about_modal(ctx),
@@ -2119,6 +2242,8 @@ impl FerroxApp {
             return;
         }
         if let Some(index) = self.tabs.iter().position(|tab| tab.sftp.has_modal()) {
+            let production = self.is_production(index);
+            self.tabs[index].sftp.production = production;
             if let Some(action) = self.tabs[index].sftp.show_dialog(ctx) {
                 self.apply_sftp_action(index, action);
             }
@@ -2287,6 +2412,7 @@ impl eframe::App for FerroxApp {
             }
         };
 
+        self.expire_shares(ctx);
         self.sync_monitors(ctx);
         self.monitor_bar(ctx);
 
@@ -2422,6 +2548,11 @@ fn render_editor_modal(ctx: &Context, state: &mut EditorState) -> EditorOutcome 
                 ui.add(TextEdit::singleline(&mut state.name).hint_text("Например, Production").desired_width(f32::INFINITY).margin(Margin::symmetric(10, 7)));
                 field_label(ui, "Папка (необязательно; вложенные — через « / »)");
                 folders_ui::folder_field(ui, &mut state.group, &state.folders);
+                env_ui::environment_field(ui, &mut state.environment);
+                if crate::keepass::available() || state.keepass {
+                    ui.checkbox(&mut state.keepass, "Брать пароль из KeePassXC")
+                        .on_hover_text("Запись ищется по адресу ssh://хост:порт (или ftp://) и логину");
+                }
                 ui.add_space(2.0);
             }
 
@@ -2493,6 +2624,7 @@ fn render_editor_modal(ctx: &Context, state: &mut EditorState) -> EditorOutcome 
                     }
                 }
                 jump_fields(ui, &mut state.jump, "Подключаться через промежуточный сервер (jump host)");
+                net_ui::proxy_fields(ui, &mut state.proxy, state.jump.enabled);
                 desktop_ui::x11_fields(ui, &mut state.x11);
             } else if matches!(state.kind, EditorKind::Telnet | EditorKind::Ftp) {
                 net_ui::fields(ui, state);
@@ -2738,6 +2870,11 @@ fn render_credentials_modal(
             {
                 outcome = CredentialOutcome::Unlock;
             }
+            let (ask, submit) = keepass_ui::keepass_row(ui, credentials);
+            if ask {
+                outcome = CredentialOutcome::Keepass;
+            }
+            submit_clicked |= submit;
             ui.add_space(5.0);
             ui.horizontal(|ui| {
                 if theme::primary_button(ui, "Подключиться").clicked() {
@@ -2750,7 +2887,10 @@ fn render_credentials_modal(
         });
     if submit_clicked {
         outcome = CredentialOutcome::Submit;
-    } else if outcome == CredentialOutcome::Unlock {
+    } else if matches!(
+        outcome,
+        CredentialOutcome::Unlock | CredentialOutcome::Keepass
+    ) {
     } else if cancel_clicked || response.should_close() {
         outcome = CredentialOutcome::Cancel;
     }

@@ -22,6 +22,12 @@ pub struct Imported {
     pub without_user: usize,
     /// Sessions that used a key file, which has to be chosen again.
     pub with_key: usize,
+    /// ssh_config: hosts behind a `ProxyCommand` or a chain of jumps.
+    pub unsupported_proxy: usize,
+    /// ssh_config: `Match` blocks, which are not evaluated.
+    pub match_blocks: usize,
+    /// ssh_config: key paths with tokens that cannot be expanded.
+    pub lost_keys: usize,
 }
 
 /// MobaXterm writes these files in the Windows code page.

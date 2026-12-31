@@ -42,6 +42,25 @@ pub enum WorkerEvent {
         add: bool,
         result: Result<(), String>,
     },
+    /// Whether a post-quantum key can be offered for a profile.
+    PqSupport {
+        profile_id: u64,
+        support: crate::ssh::keys::PqSupport,
+    },
+    /// Key login was set up for a profile, or not.
+    KeySetup {
+        profile_id: u64,
+        path: String,
+        passphrase: zeroize::Zeroizing<String>,
+        result: Result<(), String>,
+    },
+    /// The "internet through my PC" port was published on the server, or not.
+    Share {
+        tab_id: u64,
+        ticket: u64,
+        local_port: u16,
+        result: Result<u16, String>,
+    },
     /// First contact with an unknown host. The SSH handshake pauses until the
     /// GUI sends a decision through `reply`.
     HostKeyPrompt {

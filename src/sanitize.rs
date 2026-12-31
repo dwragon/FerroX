@@ -46,6 +46,59 @@ fn is_untrusted_control(ch: char) -> bool {
         )
 }
 
+/// Whether pasted text holds a character that the reader cannot see (or
+/// takes for an ordinary space) but the shell receives.
+fn is_hidden(ch: char) -> bool {
+    !matches!(ch, '\n' | '\t')
+        && (is_untrusted_control(ch)
+            || matches!(
+                ch,
+                '\u{00A0}'
+                    | '\u{115F}'
+                    | '\u{1160}'
+                    | '\u{180E}'
+                    | '\u{2000}'..='\u{200A}'
+                    | '\u{202F}'
+                    | '\u{205F}'
+                    | '\u{3000}'
+                    | '\u{3164}'
+                    | '\u{E0000}'..='\u{E007F}'
+            ))
+}
+
+/// Number of hidden characters; a Windows line ending does not count.
+pub fn hidden_count(text: &str) -> usize {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter(|&c| is_hidden(c))
+        .count()
+}
+
+/// The lines of a paste with every hidden character written out as `⟨U+XXXX⟩`.
+pub fn reveal_lines(text: &str, max_lines: usize, max_chars: usize) -> Vec<String> {
+    text.replace("\r\n", "\n")
+        .split_terminator('\n')
+        .take(max_lines)
+        .map(|line| {
+            let mut out = String::new();
+            for (index, ch) in line.chars().enumerate() {
+                if index >= max_chars {
+                    out.push('…');
+                    break;
+                }
+                if is_hidden(ch) {
+                    out.push_str(&format!("⟨U+{:04X}⟩", u32::from(ch)));
+                } else if ch == '\t' {
+                    out.push_str("    ");
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +121,17 @@ mod tests {
         assert!(!out.contains('\u{2066}'));
         assert!(out.contains('a'));
         assert!(out.contains("txt.exe"));
+    }
+
+    #[test]
+    fn hidden_characters_in_a_paste_are_counted_and_shown() {
+        assert_eq!(hidden_count("ls -la\r\ncd /tmp\n\techo ok"), 0);
+        let evil = "rm\u{00A0}x\u{202E}\x1b\rboo";
+        assert_eq!(hidden_count(evil), 4);
+        assert_eq!(
+            reveal_lines(evil, 10, 100),
+            ["rm⟨U+00A0⟩x⟨U+202E⟩⟨U+001B⟩⟨U+000D⟩boo"]
+        );
     }
 
     #[test]

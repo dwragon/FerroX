@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use eframe::egui::{Context, RichText, Ui};
 use serde::{Deserialize, Serialize};
 
+use super::tab_marks::{restore_key, TabMark, LOCAL_SHELL};
 use super::{FerroxApp, ModalState};
 use crate::lockwatch::LockWatch;
 use crate::session::{AuthMethod, Connection, Profile};
@@ -24,25 +25,50 @@ const LOCK_CHOICES: [(u32, &str); 4] = [
     (60, "через час"),
     (0, "никогда"),
 ];
-/// Stands for a local shell that has no saved profile.
-const LOCAL_SHELL: u64 = 0;
-
 #[derive(Default, Serialize, Deserialize)]
 struct OpenTabs {
     #[serde(default)]
     ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    marks: Vec<SavedMark>,
 }
 
-fn load_tabs(path: &Path) -> Vec<u64> {
-    fs::read_to_string(path)
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct SavedMark {
+    /// Index into `ids`.
+    tab: usize,
+    #[serde(flatten)]
+    mark: TabMark,
+}
+
+type Restored = Vec<(u64, Option<TabMark>)>;
+
+fn load_tabs(path: &Path) -> Restored {
+    let tabs = fs::read_to_string(path)
         .ok()
         .and_then(|text| toml::from_str::<OpenTabs>(&text).ok())
-        .map(|tabs| tabs.ids.into_iter().take(32).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    tabs.ids
+        .iter()
+        .take(32)
+        .enumerate()
+        .map(|(index, &id)| {
+            let mark = tabs.marks.iter().find(|m| m.tab == index);
+            (id, mark.map(|m| m.mark.clone()))
+        })
+        .collect()
 }
 
-fn save_tabs(path: &Path, ids: &[u64]) -> std::io::Result<()> {
-    let text = toml::to_string(&OpenTabs { ids: ids.to_vec() }).map_err(std::io::Error::other)?;
+fn save_tabs(path: &Path, tabs: &Restored) -> std::io::Result<()> {
+    let open = OpenTabs {
+        ids: tabs.iter().map(|(id, _)| *id).collect(),
+        marks: tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(tab, (_, mark))| mark.clone().map(|mark| SavedMark { tab, mark }))
+            .collect(),
+    };
+    let text = toml::to_string(&open).map_err(std::io::Error::other)?;
     let parent = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -53,9 +79,9 @@ fn save_tabs(path: &Path, ids: &[u64]) -> std::io::Result<()> {
 
 pub(super) struct Upkeep {
     /// Tabs of the last run that are still to be opened.
-    restore: VecDeque<u64>,
+    restore: VecDeque<(u64, Option<TabMark>)>,
     /// What is in the tabs file now.
-    saved: Vec<u64>,
+    saved: Restored,
     watch: Option<LockWatch>,
     last_input: SystemTime,
 }
@@ -65,7 +91,7 @@ impl Upkeep {
         let saved = load_tabs(path);
         Self {
             restore: if restore {
-                saved.iter().copied().collect()
+                saved.iter().cloned().collect()
             } else {
                 VecDeque::new()
             },
@@ -84,6 +110,7 @@ impl FerroxApp {
     pub(super) fn run_upkeep(&mut self, ctx: &Context, now: f64) {
         self.auto_lock(ctx, now);
         self.restore_next(ctx, now);
+        self.open_queued(ctx, now);
         self.remember_tabs();
         self.auto_reconnect(ctx, now);
     }
@@ -144,9 +171,10 @@ impl FerroxApp {
         {
             return;
         }
-        let Some(id) = self.upkeep.restore.pop_front() else {
+        let Some((id, mark)) = self.upkeep.restore.pop_front() else {
             return;
         };
+        self.pending_mark = mark.map(|mark| (id, mark));
         if let Some(profile) = self.repo.get(id).cloned() {
             self.replace_tab = None;
             self.begin_connect(ctx, &profile, now);
@@ -161,19 +189,25 @@ impl FerroxApp {
         if !self.upkeep.restore.is_empty() || self.quit_allowed {
             return;
         }
-        let ids: Vec<u64> =
-            self.tabs
-                .iter()
-                .filter_map(|tab| match tab.profile_id {
-                    Some(id) => self.repo.get(id).map(|_| id),
-                    None => matches!(tab.origin.connection, Connection::Local { .. })
-                        .then_some(LOCAL_SHELL),
-                })
-                .collect();
-        if ids != self.upkeep.saved {
+        let open: Restored = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let key = restore_key(tab)?;
+                if key != LOCAL_SHELL {
+                    self.repo.get(key)?;
+                }
+                let mut mark = self.tab_marks.get(&tab.id).cloned();
+                if let Some(mark) = &mut mark {
+                    mark.original.clear();
+                }
+                Some((key, mark.filter(|m| *m != TabMark::default())))
+            })
+            .collect();
+        if open != self.upkeep.saved {
             // Losing this list is harmless, so a failure is not reported.
-            let _ = save_tabs(&self.tabs_path(), &ids);
-            self.upkeep.saved = ids;
+            let _ = save_tabs(&self.tabs_path(), &open);
+            self.upkeep.saved = open;
         }
     }
 

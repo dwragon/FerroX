@@ -16,6 +16,7 @@
 //!   temporary askpass helper backed by a private Unix socket.
 
 mod jump;
+pub mod keys;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -41,6 +42,7 @@ use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use crate::backend::{command_channel, CommandSender, EventSender, HostKeyCandidate, WorkerEvent};
+use crate::proxy::ProxyConfig;
 use crate::pty::{run_pty_command, PtyExit};
 use crate::sanitize::display_text;
 use crate::session::{expand_tilde, home_dir, AuthMethod, X11Mode};
@@ -68,6 +70,8 @@ pub struct SshConnectOptions {
     pub jump: Option<Box<SshConnectOptions>>,
     /// Applies to the interactive session only.
     pub x11: X11Mode,
+    /// For the first server FerroX itself connects to.
+    pub proxy: Option<ProxyConfig>,
 }
 
 impl SshConnectOptions {
@@ -540,6 +544,21 @@ fn preflight_host_trust(
     verify_known_hosts_permissions(&options.known_hosts)?;
     if host_key_present(&options.known_hosts, &options.host, options.port)? {
         return Ok(());
+    }
+
+    if let Some(proxy) = &options.proxy {
+        let command = proxy
+            .proxy_command(&options.host, options.port)
+            .map_err(|e| anyhow!(e))?;
+        let scratch = make_session_dir()?;
+        return jump::trust_target(
+            options,
+            &command,
+            &proxy.label(),
+            scratch.path(),
+            events,
+            tab_id,
+        );
     }
 
     let target = resolve_effective_target(options)?;
@@ -1196,6 +1215,7 @@ fn run_ssh_worker(
     let mut jump_link = None;
     let mut route = Vec::new();
     if let Some(mut hop) = options.jump.take() {
+        hop.proxy = options.proxy.clone();
         preflight_host_trust(&hop, &events, tab_id)?;
         let jump_socket = session_dir.path().join("jump.sock");
         let (server, client) = start_askpass(
@@ -1209,7 +1229,7 @@ fn run_ssh_worker(
         jump::trust_target(
             &options,
             &command,
-            &format!("{}:{}", hop.host, hop.port),
+            &format!("промежуточный сервер {}:{}", hop.host, hop.port),
             session_dir.path(),
             &events,
             tab_id,
@@ -1223,6 +1243,11 @@ fn run_ssh_worker(
         ];
     } else {
         preflight_host_trust(&options, &events, tab_id)?;
+        if let Some(proxy) = &options.proxy {
+            route = proxy
+                .route(&options.host, options.port)
+                .map_err(|e| anyhow!(e))?;
+        }
     }
 
     let (mut askpass_server, askpass_client) = start_askpass(askpass_path, options.secret.take())?;
@@ -1763,6 +1788,7 @@ mod tests {
     #[test]
     fn security_options_are_explicit_and_never_accept_new_keys() {
         let options = SshConnectOptions {
+            proxy: None,
             host: "example.org".into(),
             port: 22,
             username: "alice".into(),
@@ -1818,6 +1844,7 @@ mod tests {
     #[test]
     fn auth_modes_do_not_fall_back_to_unintended_methods() {
         let mk = |auth| SshConnectOptions {
+            proxy: None,
             host: "example.org".into(),
             port: 22,
             username: "alice".into(),

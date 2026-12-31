@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use directories::{BaseDirs, ProjectDirs};
 use serde::{Deserialize, Serialize};
 
+use crate::proxy::ProxyConfig;
 use crate::tunnel::TunnelSpec;
 
 const FILE_VERSION: u32 = 1;
@@ -296,6 +297,49 @@ pub struct JumpHost {
     pub auth: AuthMethod,
 }
 
+/// What kind of server this is; `Production` asks before risky actions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Environment {
+    #[default]
+    None,
+    Development,
+    Testing,
+    Production,
+}
+
+impl Environment {
+    pub const ALL: [Self; 4] = [
+        Self::None,
+        Self::Development,
+        Self::Testing,
+        Self::Production,
+    ];
+
+    pub fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "не задано",
+            Self::Development => "разработка",
+            Self::Testing => "тест",
+            Self::Production => "production",
+        }
+    }
+
+    /// Mark next to the session name.
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Development => Some("DEV"),
+            Self::Testing => Some("TEST"),
+            Self::Production => Some("PROD"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub id: u64,
@@ -311,6 +355,14 @@ pub struct Profile {
     /// Tunnels opened automatically after an SSH connection succeeds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tunnels: Vec<TunnelSpec>,
+    #[serde(default, skip_serializing_if = "Environment::is_none")]
+    pub environment: Environment,
+    /// Ask KeePassXC for the password instead of showing the login dialog.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keepass: bool,
+    /// How SSH reaches the server (with a jump host: how it reaches that one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyConfig>,
 }
 
 impl Profile {
@@ -323,6 +375,9 @@ impl Profile {
             jump: None,
             x11: X11Mode::Off,
             tunnels: Vec::new(),
+            environment: Environment::None,
+            keepass: false,
+            proxy: None,
         }
     }
 
@@ -365,6 +420,10 @@ impl Profile {
         }
         for tunnel in &self.tunnels {
             tunnel.validate()?;
+        }
+
+        if let Some(proxy) = &self.proxy {
+            proxy.validate()?;
         }
 
         if let Some(jump) = &self.jump {

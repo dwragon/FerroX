@@ -1,5 +1,6 @@
 //! Telnet and FTP: editor fields, tabs and the warning about clear text.
 
+use crate::proxy::ProxyConfig;
 use eframe::egui::{Color32, Context, Id, Margin, Modal, RichText, TextEdit, Ui};
 use tokio::sync::mpsc;
 use zeroize::{Zeroize, Zeroizing};
@@ -270,8 +271,121 @@ impl FerroxApp {
             }
             _ => {
                 self.replace_tab = None;
+                self.folder_queue.clear();
                 self.focus_terminal = true;
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ProxyChoice {
+    #[default]
+    Direct,
+    Socks5,
+    Http,
+    Command,
+}
+
+#[derive(Default)]
+pub(super) struct ProxyFields {
+    choice: ProxyChoice,
+    host: String,
+    port: String,
+    command: String,
+}
+
+impl ProxyFields {
+    pub(super) fn from(proxy: Option<&ProxyConfig>) -> Self {
+        let mut fields = Self::default();
+        match proxy {
+            None => {}
+            Some(ProxyConfig::Socks5 { host, port }) => {
+                fields.choice = ProxyChoice::Socks5;
+                (fields.host, fields.port) = (host.clone(), port.to_string());
+            }
+            Some(ProxyConfig::Http { host, port }) => {
+                fields.choice = ProxyChoice::Http;
+                (fields.host, fields.port) = (host.clone(), port.to_string());
+            }
+            Some(ProxyConfig::Command { command }) => {
+                fields.choice = ProxyChoice::Command;
+                fields.command = command.clone();
+            }
+        }
+        fields
+    }
+
+    pub(super) fn to_config(&self) -> Result<Option<ProxyConfig>, String> {
+        let host = self.host.trim().to_owned();
+        let port = || {
+            self.port
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| "Порт прокси должен быть числом.".to_owned())
+        };
+        Ok(match self.choice {
+            ProxyChoice::Direct => None,
+            ProxyChoice::Socks5 => Some(ProxyConfig::Socks5 {
+                host,
+                port: port()?,
+            }),
+            ProxyChoice::Http => Some(ProxyConfig::Http {
+                host,
+                port: port()?,
+            }),
+            ProxyChoice::Command => Some(ProxyConfig::Command {
+                command: self.command.trim().to_owned(),
+            }),
+        })
+    }
+}
+
+pub(super) fn proxy_fields(ui: &mut Ui, fields: &mut ProxyFields, jumped: bool) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(if jumped {
+            "Связь с промежуточным сервером:"
+        } else {
+            "Связь с сервером:"
+        });
+        for (choice, title) in [
+            (ProxyChoice::Direct, "напрямую"),
+            (ProxyChoice::Socks5, "SOCKS5"),
+            (ProxyChoice::Http, "HTTP"),
+            (ProxyChoice::Command, "ProxyCommand"),
+        ] {
+            ui.selectable_value(&mut fields.choice, choice, title);
+        }
+    });
+    match fields.choice {
+        ProxyChoice::Direct => {}
+        ProxyChoice::Socks5 | ProxyChoice::Http => {
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut fields.host)
+                        .hint_text("адрес прокси, например 127.0.0.1")
+                        .desired_width(230.0),
+                );
+                ui.add(
+                    TextEdit::singleline(&mut fields.port)
+                        .hint_text("порт")
+                        .desired_width(70.0),
+                );
+            });
+        }
+        ProxyChoice::Command => {
+            ui.add(
+                TextEdit::singleline(&mut fields.command)
+                    .hint_text("команда; %h и %p заменит OpenSSH")
+                    .font(eframe::egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.label(
+                RichText::new("Команда выполняется на этом компьютере при каждом подключении.")
+                    .size(11.5)
+                    .color(crate::theme::orange()),
+            );
         }
     }
 }

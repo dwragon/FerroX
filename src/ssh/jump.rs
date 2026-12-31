@@ -39,6 +39,7 @@ fn master_args(
     options: &SshConnectOptions,
     socket: &Path,
     can_answer: bool,
+    route: &[String],
 ) -> Result<Vec<OsString>> {
     let mut settings = common_security_options(options, true)?;
     if !can_answer {
@@ -47,7 +48,7 @@ fn master_args(
         settings.push("BatchMode=yes".into());
     }
     let mut args: Vec<OsString> = Vec::new();
-    for setting in settings {
+    for setting in route.iter().cloned().chain(settings) {
         args.push("-o".into());
         args.push(setting.into());
     }
@@ -73,6 +74,22 @@ pub(super) fn open(
     socket: &Path,
     askpass: Option<&AskpassSocket>,
 ) -> Result<JumpLink> {
+    let route = match &options.proxy {
+        Some(proxy) => proxy
+            .route(&options.host, options.port)
+            .map_err(|e| anyhow!(e))?,
+        None => Vec::new(),
+    };
+    open_routed(options, socket, askpass, &route)
+}
+
+/// As `open`, with `-o` settings that lead to the server another way.
+pub(super) fn open_routed(
+    options: &SshConnectOptions,
+    socket: &Path,
+    askpass: Option<&AskpassSocket>,
+    route: &[String],
+) -> Result<JumpLink> {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -82,7 +99,7 @@ pub(super) fn open(
         })
         .context("Не удалось открыть PTY для промежуточного сервера.")?;
     let mut command = CommandBuilder::new(ssh_binary());
-    command.args(master_args(options, socket, askpass.is_some())?);
+    command.args(master_args(options, socket, askpass.is_some(), route)?);
     apply_askpass_env(&mut command, askpass)?;
     let mut reader = pair
         .master
@@ -125,7 +142,7 @@ pub(super) fn open(
                 .map(|buffer| String::from_utf8_lossy(&buffer).trim().to_owned())
                 .unwrap_or_default();
             bail!(
-                "Не удалось подключиться к промежуточному серверу {}:{}. {}",
+                "Не удалось подключиться к {}:{}. {}",
                 options.host,
                 options.port,
                 display_text(&text, 400)
@@ -301,6 +318,7 @@ mod tests {
     #[test]
     fn jump_master_is_as_strict_as_a_direct_session() {
         let options = SshConnectOptions {
+            proxy: None,
             host: "bastion".into(),
             port: 22,
             username: "alice".into(),
@@ -310,7 +328,7 @@ mod tests {
             jump: None,
             x11: X11Mode::Off,
         };
-        let text = master_args(&options, Path::new("/tmp/j.sock"), false)
+        let text = master_args(&options, Path::new("/tmp/j.sock"), false, &[])
             .unwrap()
             .iter()
             .map(|a| a.to_string_lossy().into_owned())

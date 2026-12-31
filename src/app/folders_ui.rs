@@ -148,6 +148,14 @@ fn level(
             actions.push(Action::ToggleGroup(folder.clone()));
         }
         response.context_menu(|ui| {
+            if ui
+                .button("Открыть все сессии")
+                .on_hover_text("Уже открытые пропускаются, оборвавшиеся переподключаются")
+                .clicked()
+            {
+                actions.push(Action::OpenFolder(folder.clone()));
+                ui.close_menu();
+            }
             if ui.button("Новая сессия здесь").clicked() {
                 actions.push(Action::NewSessionIn(folder.clone()));
                 ui.close_menu();
@@ -216,6 +224,15 @@ fn profile_row(
     let selected = tree.active == Some(profile.id);
     let (response, rect) = row(ui, id, depth, icon, tint, &profile.name, selected);
     response.dnd_set_drag_payload(profile.id);
+    if let Some(badge) = profile.environment.badge() {
+        ui.painter().text(
+            rect.right_center() - Vec2::new(8.0, 0.0),
+            Align2::RIGHT_CENTER,
+            badge,
+            FontId::proportional(9.5),
+            super::env_ui::color(profile.environment),
+        );
+    }
     // Dropping onto a session means "into its folder".
     drop_target(ui, &response, rect, profile.group.as_deref(), actions);
     if response.dragged() {
@@ -245,6 +262,12 @@ fn profile_row(
         }
         if ui.button("Изменить…").clicked() {
             actions.push(Action::EditProfile(profile.id));
+            ui.close_menu();
+        }
+        if matches!(profile.connection, Connection::Ssh { .. })
+            && ui.button("Настроить вход по ключу…").clicked()
+        {
+            actions.push(Action::SetupKey(profile.id));
             ui.close_menu();
         }
         ui.menu_button("Переместить в", |ui| {

@@ -1,6 +1,7 @@
 //! Workspace features layered over the tabs: search, duplicate/reconnect and
 //! the tunnel dock.
 
+use crate::share_ui::ShareAction;
 use std::path::PathBuf;
 
 use zeroize::Zeroizing;
@@ -10,6 +11,7 @@ use eframe::egui::{self, Context, Frame, Key, Margin, RichText, TextEdit, Ui};
 use super::{FerroxApp, Tab};
 use crate::backend::{BackendCommand, WorkerEvent};
 use crate::hotkeys::{self, HotAction};
+use crate::terminal::SearchOutcome;
 use crate::terminal_ui;
 use crate::theme;
 use crate::tunnel_ui::TunnelAction;
@@ -18,7 +20,8 @@ use crate::tunnel_ui::TunnelAction;
 pub(super) struct SearchBar {
     open: bool,
     query: String,
-    missed: bool,
+    regex: bool,
+    result: Option<SearchOutcome>,
     focus: bool,
 }
 
@@ -29,13 +32,15 @@ impl FerroxApp {
     }
 
     /// Put a freshly opened tab in place of the one it reconnects.
-    pub(super) fn place_tab(&mut self, tab: Tab) {
+    pub(super) fn place_tab(&mut self, mut tab: Tab) {
         self.home = false;
         let replaced = self.replace_tab.and_then(|old| {
             self.tabs
                 .iter()
                 .position(|t| t.id == old && t.is_ssh == tab.is_ssh)
         });
+        let old = replaced.map(|position| self.tabs[position].id);
+        self.adopt_mark(&mut tab, old);
         match replaced {
             Some(position) => {
                 // Dropping the old senders ends its workers.
@@ -130,7 +135,7 @@ impl FerroxApp {
                     field.request_focus();
                 }
                 if field.changed() {
-                    search.missed = false;
+                    search.result = None;
                 }
                 if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     step = Some(!ui.input(|i| i.modifiers.shift));
@@ -143,15 +148,40 @@ impl FerroxApp {
                 if ui.button("↓ позже").clicked() {
                     step = Some(false);
                 }
+                if ui
+                    .toggle_value(&mut search.regex, ".*")
+                    .on_hover_text("Регулярное выражение")
+                    .changed()
+                {
+                    search.result = None;
+                }
                 close |= ui.button("Закрыть").clicked();
-                if search.missed {
-                    ui.label(RichText::new("не найдено").color(theme::red()));
+                match search.result {
+                    Some(SearchOutcome::NotFound) => {
+                        ui.label(RichText::new("не найдено").color(theme::red()));
+                    }
+                    Some(SearchOutcome::BadPattern) => {
+                        ui.label(RichText::new("ошибка в выражении").color(theme::red()));
+                    }
+                    Some(SearchOutcome::Found { index, total, more }) => {
+                        let index = if index == 0 {
+                            "?".to_owned()
+                        } else {
+                            index.to_string()
+                        };
+                        let more = if more { "+" } else { "" };
+                        ui.label(
+                            RichText::new(format!("{index} из {total}{more}"))
+                                .color(theme::muted()),
+                        );
+                    }
+                    None => {}
                 }
             });
         });
         if let Some(older) = step {
             if let Ok(mut term) = terminal.lock() {
-                search.missed = !term.find(&search.query, older);
+                search.result = Some(term.find(&search.query, older, search.regex));
             }
         }
         if close {
@@ -184,6 +214,47 @@ impl FerroxApp {
                         ctx.request_repaint();
                     });
                 }
+                TunnelAction::Share(ShareAction::Publish { ticket, local_port }) => {
+                    let Some(socket) = socket.clone() else {
+                        continue;
+                    };
+                    let events = self.events_tx.clone();
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let result =
+                            crate::tunnel::publish(&crate::ssh::ssh_binary(), &socket, local_port);
+                        let _ = events.send(WorkerEvent::Share {
+                            tab_id,
+                            ticket,
+                            local_port,
+                            result,
+                        });
+                        ctx.request_repaint();
+                    });
+                }
+                TunnelAction::Share(ShareAction::Unpublish {
+                    remote_port,
+                    local_port,
+                }) => {
+                    let Some(socket) = socket.clone() else {
+                        continue;
+                    };
+                    std::thread::spawn(move || {
+                        // The local proxy is already gone; nothing to report.
+                        let _ = crate::tunnel::unpublish(
+                            &crate::ssh::ssh_binary(),
+                            &socket,
+                            remote_port,
+                            local_port,
+                        );
+                    });
+                }
+                TunnelAction::Share(ShareAction::Type(text)) => {
+                    if let Some(tx) = &self.tabs[index].command_tx {
+                        let _ = tx.send(BackendCommand::Input(text.into_bytes()));
+                        self.focus_terminal = true;
+                    }
+                }
                 TunnelAction::Remember { spec, remember } => {
                     let Some(mut profile) = profile_id.and_then(|id| self.repo.get(id).cloned())
                     else {
@@ -199,6 +270,38 @@ impl FerroxApp {
                     }
                 }
             }
+        }
+    }
+
+    pub(super) fn share_published(
+        &mut self,
+        ctx: &Context,
+        tab_id: u64,
+        ticket: u64,
+        local_port: u16,
+        result: Result<u16, String>,
+    ) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let follow_up = self.tabs[index]
+            .tunnels
+            .share
+            .published(ticket, local_port, result);
+        if let Some(action) = follow_up {
+            self.apply_tunnel_actions(ctx, index, vec![TunnelAction::Share(action)]);
+        }
+    }
+
+    /// Run the auto-off timers, also for tabs whose dock is not on screen.
+    pub(super) fn expire_shares(&mut self, ctx: &Context) {
+        for index in 0..self.tabs.len() {
+            if let Some(action) = self.tabs[index].tunnels.share.expire() {
+                self.apply_tunnel_actions(ctx, index, vec![TunnelAction::Share(action)]);
+            }
+        }
+        if self.tabs.iter().any(|tab| tab.tunnels.share.active()) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
     }
 
@@ -382,11 +485,7 @@ impl FerroxApp {
             }
             if !result.inputs.is_empty() {
                 self.record_input(index, &result.inputs, now);
-                let targets = if self.multiexec {
-                    self.input_targets()
-                } else {
-                    vec![index]
-                };
+                let targets = self.broadcast_targets(index);
                 for target in targets {
                     if let Some(tx) = &self.tabs[target].command_tx {
                         for bytes in &result.inputs {

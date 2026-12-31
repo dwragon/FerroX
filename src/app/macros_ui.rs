@@ -163,9 +163,10 @@ impl FerroxApp {
         self.focus_terminal = true;
     }
 
-    /// Ask before sending to several servers at once.
+    /// Ask before sending to several servers at once or to production.
     fn request_playback(&mut self, id: u64, now: f64) {
-        if self.input_targets().len() > 1 {
+        let targets = self.input_targets();
+        if targets.len() > 1 || targets.iter().any(|&i| self.is_production(i)) {
             self.modal = ModalState::ConfirmRunMacro { id };
         } else {
             self.start_playback(id, now);
@@ -457,11 +458,15 @@ impl FerroxApp {
 
     /// Returns through `self.modal` while the question is still open.
     pub(super) fn macro_confirm_modal(&mut self, ctx: &Context, modal: ModalState, now: f64) {
+        let production = match &modal {
+            ModalState::ConfirmRunMacro { .. } => self.production_titles(&self.input_targets()),
+            _ => Vec::new(),
+        };
         let (title, detail, action) = match &modal {
             ModalState::ConfirmRunMacro { id } => (
-                "Запустить макрос на нескольких серверах?".to_owned(),
+                "Запустить макрос?".to_owned(),
                 format!(
-                    "MultiExec: команды уйдут в терминалы: {}.\n{}",
+                    "Команды уйдут в терминалы: {}.\n{}",
                     self.input_targets().len(),
                     self.macros
                         .get(*id)
@@ -484,6 +489,7 @@ impl FerroxApp {
             .show(ctx, |ui| {
                 ui.set_width(440.0);
                 ui.label(RichText::new(title).size(18.0).color(theme::fg()));
+                super::env_ui::production_warning(ui, &production);
                 ui.label(RichText::new(detail).color(theme::muted()));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {

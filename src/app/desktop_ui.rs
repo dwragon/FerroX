@@ -185,6 +185,7 @@ impl FerroxApp {
                     secret: gateway_secret,
                     known_hosts,
                     jump: None,
+                    proxy: None,
                     x11: X11Mode::Off,
                 }),
                 Err(err) => {
